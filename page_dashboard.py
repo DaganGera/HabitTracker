@@ -235,7 +235,7 @@ class DashboardPage(ctk.CTkScrollableFrame):
         self._stats_frame.columnconfigure((0, 1), weight=1)
 
         today = date.today().isoformat()
-        habits = db.get_habits(self.db_path)
+        habits = db.get_habits_for_date(self.db_path, date.today())
         logs = db.get_logs_for_date(self.db_path, today)
 
         total = len(habits)
@@ -316,7 +316,7 @@ class DashboardPage(ctk.CTkScrollableFrame):
         self._habits_section.columnconfigure(0, weight=1)
 
         today = date.today().isoformat()
-        habits = db.get_habits(self.db_path)
+        habits = db.get_habits_for_date(self.db_path, date.today())
         logs = db.get_logs_for_date(self.db_path, today)
 
         # Section header
@@ -341,6 +341,7 @@ class DashboardPage(ctk.CTkScrollableFrame):
             ).pack(padx=12, pady=5)
 
         if not habits:
+            rest_day = bool(db.get_habits(self.db_path))
             empty = ctk.CTkFrame(self._habits_section, fg_color=C["bg_card"],
                                  corner_radius=14, border_width=1,
                                  border_color=C["border"])
@@ -348,18 +349,19 @@ class DashboardPage(ctk.CTkScrollableFrame):
             ctk.CTkLabel(empty, text="🌱", font=ctk.CTkFont(size=40),
                          fg_color=C["transparent"]).pack(pady=(36, 8))
             ctk.CTkLabel(
-                empty, text="No habits yet",
+                empty, text="Nothing scheduled today" if rest_day else "No habits yet",
                 font=ctk.CTkFont(family="Segoe UI", size=16, weight="bold"),
                 text_color=C["text"], fg_color=C["transparent"]
             ).pack()
             ctk.CTkLabel(
                 empty,
-                text="Add your first habit to start building better routines.",
+                text="Your habits are back on their next scheduled day." if rest_day
+                else "Add your first habit to start building better routines.",
                 font=ctk.CTkFont(family="Segoe UI", size=12),
                 text_color=C["text2"], fg_color=C["transparent"]
             ).pack(pady=(4, 0))
             ctk.CTkButton(
-                empty, text="+ Add First Habit",
+                empty, text="+ Add Habit" if rest_day else "+ Add First Habit",
                 font=ctk.CTkFont(family="Segoe UI", size=13, weight="bold"),
                 fg_color=C["accent"], hover_color=C["accent_h"],
                 text_color="#FFFFFF", corner_radius=8, height=38,

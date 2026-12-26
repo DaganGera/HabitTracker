@@ -22,8 +22,8 @@ def analyse(db_path: str, days: int = 30) -> dict:
     start = end - timedelta(days=days - 1)
     logs = db.get_logs_range(db_path, start.isoformat(), end.isoformat())
 
-    habit_stats = _per_habit_stats(habits, logs, start, end, days)
-    day_rates = _day_of_week_rates(logs, start, end)
+    habit_stats = _per_habit_stats(db_path, habits, logs, start, days)
+    day_rates = _day_of_week_rates(habits, logs, start, end)
     trend = _trend(logs, habits, end)
     overall = _consistency_score(habit_stats)
     grade = _grade(overall)
@@ -59,7 +59,7 @@ def analyse(db_path: str, days: int = 30) -> dict:
 
 # ── Per-habit statistics ──────────────────────────────────────────────────────
 
-def _per_habit_stats(habits, logs, start: date, end: date, days: int) -> dict:
+def _per_habit_stats(db_path: str, habits, logs, start: date, days: int) -> dict:
     # Build a lookup: {habit_id: {date: completed}}
     log_map: dict[int, dict[str, bool]] = defaultdict(dict)
     for lg in logs:
@@ -68,37 +68,25 @@ def _per_habit_stats(habits, logs, start: date, end: date, days: int) -> dict:
     stats = {}
     for h in habits:
         hid = h["id"]
-        completed_dates = {
-            ds for ds, done in log_map[hid].items() if done
-        }
-        missed = days - len(completed_dates)
-        rate = len(completed_dates) / days
+        done = {ds for ds, completed in log_map[hid].items() if completed}
+        due = [d for d in (start + timedelta(days=n) for n in range(days))
+               if db.is_scheduled(h, d)]
+        done_due = [d for d in due if d.isoformat() in done]
+        missed = len(due) - len(done_due)
+        rate = len(done_due) / len(due) if due else 0.0
 
-        # Current streak
-        streak = 0
-        d = end
-        while True:
-            if log_map[hid].get(d.isoformat()):
-                streak += 1
-                d -= timedelta(days=1)
-            else:
-                break
+        # Longest streak in window, counted in scheduled days
+        longest = run = 0
+        for d in due:
+            run = run + 1 if d.isoformat() in done else 0
+            longest = max(longest, run)
 
-        # Longest streak in window
-        longest = 0
-        run = 0
-        cur = start
-        while cur <= end:
-            if log_map[hid].get(cur.isoformat()):
-                run += 1
-                longest = max(longest, run)
-            else:
-                run = 0
-            cur += timedelta(days=1)
+        streak = db.get_streak(db_path, hid)
+        longest = max(longest, streak)
 
         stats[hid] = {
             "rate": rate,
-            "completed_days": len(completed_dates),
+            "completed_days": len(done_due),
             "missed_days": missed,
             "current_streak": streak,
             "longest_streak": longest,
@@ -108,17 +96,24 @@ def _per_habit_stats(habits, logs, start: date, end: date, days: int) -> dict:
 
 # ── Day-of-week analysis ──────────────────────────────────────────────────────
 
-def _day_of_week_rates(logs, start: date, end: date) -> dict[str, float]:
-    """Average completion fraction for each weekday across all habits."""
+def _count_due_and_done(habits, logs, start: date, end: date):
+    """Yield (day, habits due, habits done) for each day from start to end."""
+    done = {(lg["habit_id"], lg["date"]) for lg in logs if lg["completed"]}
+    d = start
+    while d <= end:
+        due = [h["id"] for h in habits if db.is_scheduled(h, d)]
+        yield d, len(due), sum((hid, d.isoformat()) in done for hid in due)
+        d += timedelta(days=1)
+
+
+def _day_of_week_rates(habits, logs, start: date, end: date) -> dict[str, float]:
+    """Share of scheduled habits done on each weekday, including days never logged."""
     day_done: dict[int, int] = defaultdict(int)
     day_total: dict[int, int] = defaultdict(int)
 
-    for lg in logs:
-        d = date.fromisoformat(lg["date"])
-        wd = d.weekday()  # 0=Mon … 6=Sun
-        day_total[wd] += 1
-        if lg["completed"]:
-            day_done[wd] += 1
+    for d, due, done in _count_due_and_done(habits, logs, start, end):
+        day_total[d.weekday()] += due
+        day_done[d.weekday()] += done
 
     rates = {}
     for i, name in enumerate(DAY_NAMES):
@@ -133,7 +128,6 @@ def _trend(logs, habits, end: date) -> str:
     """Compare last-14-day rate vs previous-14-day rate."""
     if not habits:
         return "neutral"
-    n = len(habits)
     half = 14
 
     recent_start = end - timedelta(days=half - 1)
@@ -141,13 +135,9 @@ def _trend(logs, habits, end: date) -> str:
     prev_end = recent_start - timedelta(days=1)
 
     def _rate(s: date, e: date) -> float:
-        cnt = sum(
-            1 for lg in logs
-            if lg["completed"]
-            and s.isoformat() <= lg["date"] <= e.isoformat()
-        )
-        denom = half * n
-        return cnt / denom if denom else 0.0
+        counts = list(_count_due_and_done(habits, logs, s, e))
+        due = sum(c[1] for c in counts)
+        return sum(c[2] for c in counts) / due if due else 0.0
 
     r = _rate(recent_start, end)
     p = _rate(prev_start, prev_end)
