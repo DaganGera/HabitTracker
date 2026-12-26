@@ -227,14 +227,7 @@ def _make_heatmap(parent, db_path: str):
     today = date.today()
     start = today - timedelta(days=today.weekday() + (WEEKS - 1) * 7)
 
-    logs     = db.get_logs_range(db_path, start.isoformat(), today.isoformat())
-    habits   = db.get_habits(db_path)
-    n_habits = len(habits)
-
-    day_done: dict[str, int] = {}
-    for lg in logs:
-        ds = lg["date"]
-        day_done[ds] = day_done.get(ds, 0) + (1 if lg["completed"] else 0)
+    rates = dict(db.get_daily_rates(db_path, days=(today - start).days + 1))
 
     CELL, GAP, LEFT_PAD, TOP_PAD = 16, 3, 34, 22
     cw = LEFT_PAD + WEEKS * (CELL + GAP) + 16
@@ -263,8 +256,7 @@ def _make_heatmap(parent, db_path: str):
             x1 = LEFT_PAD + week * (CELL + GAP)
             y1 = TOP_PAD + row * (CELL + GAP)
             is_future = d > today
-            done = day_done.get(d.isoformat(), 0)
-            rate = (done / n_habits) if n_habits and not is_future else None
+            rate = rates.get(d.isoformat())
             fill = _cell_color(rate, is_future)
             outline = C["accent"] if d == today else fill
             canvas.create_rectangle(x1, y1, x1 + CELL, y1 + CELL,

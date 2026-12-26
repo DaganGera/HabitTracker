@@ -85,6 +85,23 @@ def get_habits(db_path: str, active_only: bool = True) -> list[dict]:
     return [dict(r) for r in rows]
 
 
+def scheduled_weekdays(habit: dict) -> set[int]:
+    """ISO weekdays (1=Mon … 7=Sun) a habit is due on."""
+    if habit.get("frequency", "daily") == "daily":
+        return set(range(1, 8))
+    days = {int(d) for d in (habit.get("days") or "").split(",") if d.strip().isdigit()}
+    return days & set(range(1, 8)) or set(range(1, 8))
+
+
+def is_scheduled(habit: dict, day: date) -> bool:
+    return day.isoweekday() in scheduled_weekdays(habit)
+
+
+def get_habits_for_date(db_path: str, day: date) -> list[dict]:
+    """Active habits that are due on the given day."""
+    return [h for h in get_habits(db_path) if is_scheduled(h, day)]
+
+
 def add_habit(db_path: str, name: str, description: str = "",
               color: str = "#7C5C3E", icon: str = "🌟",
               frequency: str = "daily", days: str = "1,2,3,4,5,6,7") -> int:
@@ -148,83 +165,77 @@ def get_logs_range(db_path: str, start: str, end: str) -> list[dict]:
 
 # ── Statistics helpers ────────────────────────────────────────────────────────
 
-def get_completion_rate(db_path: str, habit_id: int, days: int = 30) -> float:
-    """Completion % for a habit over the last N days (0.0–1.0)."""
-    end = date.today()
-    start = end - timedelta(days=days - 1)
+def _habit_and_done_dates(db_path: str, habit_id: int) -> tuple[dict, set[str]]:
     with _conn(db_path) as con:
-        row = con.execute(
-            "SELECT COUNT(*) AS total, SUM(completed) AS done "
-            "FROM habit_logs "
-            "WHERE habit_id = ? AND date >= ? AND date <= ?",
-            (habit_id, start.isoformat(), end.isoformat())
-        ).fetchone()
-    total = row["total"] or 0
-    done = row["done"] or 0
-    return done / days  # measured against calendar days, not just logged days
+        habit = con.execute("SELECT * FROM habits WHERE id = ?", (habit_id,)).fetchone()
+        rows = con.execute(
+            "SELECT date FROM habit_logs WHERE habit_id = ? AND completed = 1",
+            (habit_id,)
+        ).fetchall()
+    return (dict(habit) if habit else {}), {r["date"] for r in rows}
+
+
+def get_completion_rate(db_path: str, habit_id: int, days: int = 30) -> float:
+    """Share of the scheduled days in the last N calendar days that were done (0.0–1.0)."""
+    habit, done = _habit_and_done_dates(db_path, habit_id)
+    today = date.today()
+    due = [d for d in (today - timedelta(days=n) for n in range(days))
+           if is_scheduled(habit, d)]
+    if not due:
+        return 0.0
+    return sum(d.isoformat() in done for d in due) / len(due)
 
 
 def get_daily_rates(db_path: str, days: int = 30) -> list[tuple[str, float]]:
-    """List of (date_str, completion_fraction) for the last N days."""
+    """List of (date_str, share of that day's scheduled habits done) for the last N days."""
+    habits = get_habits(db_path)
+    if not habits:
+        return []
+
     end = date.today()
     start = end - timedelta(days=days - 1)
-
-    with _conn(db_path) as con:
-        habits = con.execute(
-            "SELECT id FROM habits WHERE is_active = 1"
-        ).fetchall()
-        habit_ids = [r["id"] for r in habits]
-
-        if not habit_ids:
-            return []
-
-        rows = con.execute(
-            "SELECT date, SUM(completed) AS done, COUNT(*) AS total "
-            "FROM habit_logs "
-            "WHERE habit_id IN ({}) AND date >= ? AND date <= ? "
-            "GROUP BY date ORDER BY date".format(",".join("?" * len(habit_ids))),
-            (*habit_ids, start.isoformat(), end.isoformat())
-        ).fetchall()
+    done = {(lg["habit_id"], lg["date"])
+            for lg in get_logs_range(db_path, start.isoformat(), end.isoformat())
+            if lg["completed"]}
 
     result = []
-    d = start
-    row_map = {r["date"]: r for r in rows}
-    n_habits = len(habit_ids)
-    while d <= end:
+    for n in range(days):
+        d = start + timedelta(days=n)
         ds = d.isoformat()
-        if ds in row_map and n_habits:
-            rate = row_map[ds]["done"] / n_habits
-        else:
-            rate = 0.0
+        due = [h["id"] for h in habits if is_scheduled(h, d)]
+        rate = sum((hid, ds) in done for hid in due) / len(due) if due else 0.0
         result.append((ds, rate))
-        d += timedelta(days=1)
     return result
 
 
-def get_streak(db_path: str, habit_id: int) -> int:
-    """Current consecutive-day streak for a habit."""
-    with _conn(db_path) as con:
-        rows = con.execute(
-            "SELECT date FROM habit_logs WHERE habit_id = ? AND completed = 1 "
-            "ORDER BY date DESC",
-            (habit_id,)
-        ).fetchall()
-    if not rows:
+def current_streak(habit: dict, done: set[str], today: date) -> int:
+    """
+    Scheduled days done in a row, up to today. Days the habit is not scheduled
+    for are skipped, and today only counts once it is done.
+    """
+    if not done:
         return 0
+    first = date.fromisoformat(min(done))
     streak = 0
-    d = date.today()
-    for row in rows:
-        log_d = date.fromisoformat(row["date"])
-        if log_d == d or log_d == d - timedelta(days=1):
-            streak += 1
-            d = log_d
-        else:
-            break
+    d = today
+    while d >= first:
+        if is_scheduled(habit, d):
+            if d.isoformat() in done:
+                streak += 1
+            elif d != today:
+                break
+        d -= timedelta(days=1)
     return streak
 
 
+def get_streak(db_path: str, habit_id: int) -> int:
+    """Current streak for a habit, counted in scheduled days."""
+    habit, done = _habit_and_done_dates(db_path, habit_id)
+    return current_streak(habit, done, date.today())
+
+
 def get_last7(db_path: str, habit_id: int) -> list[bool | None]:
-    """List of 7 bools (Mon→Sun of current week) — None means not yet."""
+    """List of 7 bools for the last 7 days, oldest first — None means not logged."""
     end = date.today()
     start = end - timedelta(days=6)
     with _conn(db_path) as con:
